@@ -1,0 +1,32 @@
+# macOS
+.DS_Store
+.AppleDouble
+.LSOverride
+._*
+
+# Xcode & Swift Build Artifacts
+build/
+DerivedData/
+.build/
+.swiftpm/
+*.xcscmblueprint
+*.xccheckout
+*.xcuserdata
+xcuserdata/
+*.moved-aside
+*.hmap
+*.ipa
+*.dSYM.zip
+*.dSYM
+
+# Accidental Media / Test Outputs (Data/ sample files stay tracked)
+*.jpg
+*.jpeg
+*.png
+*.heic
+*.HEIC
+*.mp4
+*.mov
+*.obj
+*.mtl
+*.exr
