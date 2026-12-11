@@ -47,7 +47,11 @@ struct HelloPhotogrammetry: ParsableCommand {
             help: "featureSensitivity {normal, high}  Set to high if the scanned object does not contain a lot of discernible structures, edges or textures.",
             transform: Configuration.FeatureSensitivity.init)
     private var featureSensitivity: Configuration.FeatureSensitivity?
-    
+   
+    @Flag(name: .long, 
+	help: "Disable automatic foreground object masking (useful for full scenes and room scians).")
+    private var disableObjectMasking: Bool = false
+ 
     /// The main run loop entered at the end of the file.
     func run() {
         guard PhotogrammetrySession.isSupported else {
@@ -137,6 +141,7 @@ struct HelloPhotogrammetry: ParsableCommand {
         var configuration = PhotogrammetrySession.Configuration()
         sampleOrdering.map { configuration.sampleOrdering = $0 }
         featureSensitivity.map { configuration.featureSensitivity = $0 }
+	configuration.isObjectMaskingEnabled = !disableObjectMasking
         return configuration
     }
 
