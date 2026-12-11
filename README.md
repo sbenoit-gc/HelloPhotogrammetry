@@ -2,7 +2,7 @@
 
 Generate 3D objects from images using RealityKit Object Capture.
 
-Updates: 2026 to exose ne API options for more flexiblity 
+Updates: 2026 to expose new API options for more flexiblity 
 
 ## Overview
 
