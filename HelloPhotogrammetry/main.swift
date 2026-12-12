@@ -49,8 +49,12 @@ struct HelloPhotogrammetry: ParsableCommand {
     private var featureSensitivity: Configuration.FeatureSensitivity?
    
     @Flag(name: .long, 
-	help: "Disable automatic foreground object masking (useful for full scenes and room scians).")
+	help: "Disable automatic foreground object masking (useful for full scenes and room scans).")
     private var disableObjectMasking: Bool = false
+
+    @Flag(name: .long, 
+	help: "Quad-based mesh insted of triangles (macOS 14+)")
+    private var quads: Bool = false 
  
     /// The main run loop entered at the end of the file.
     func run() {
@@ -142,6 +146,9 @@ struct HelloPhotogrammetry: ParsableCommand {
         sampleOrdering.map { configuration.sampleOrdering = $0 }
         featureSensitivity.map { configuration.featureSensitivity = $0 }
 	configuration.isObjectMaskingEnabled = !disableObjectMasking
+	if #available(macOS 15.0, *), quads {
+		configuration.meshPrimitive = .quad
+	}
         return configuration
     }
 
