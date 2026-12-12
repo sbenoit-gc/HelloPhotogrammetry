@@ -55,6 +55,34 @@ struct HelloPhotogrammetry: ParsableCommand {
     @Flag(name: .long, 
 	help: "Quad-based mesh insted of triangles (macOS 14+)")
     private var quads: Bool = false 
+
+@Option(name: .long,
+        parsing: .next,
+        help: "Max polygons for custom detail mode,auto-selects custom detail mode (e.g. 500000).")
+private var maxPolygons: UInt?
+
+@Option(name: .long,
+        parsing: .next,
+        help: "Max texture size in custom detail mode {1k, 2k, 4k, 8k, 16k}.")
+private var textureSize: String?
+
+@Option(name: .long,
+        parsing: .next,
+        help: "Texture mage format for custom detail mode {png, jpeg}.")
+private var textureFormat: String?
+
+mutating func validate() throws {
+    let hasCustomFlag = (maxPolygons != nil || textureSize != nil || textureFormat != nil)
+    if hasCustomFlag, let detail = detail {
+        if #available(macOS 15.0, *) {
+            if detail != .custom {
+                throw ValidationError("Cannot combine -d \(detail) with --max-polygons, --texture-size, or --texture-format.")
+            }
+        }
+    }
+}
+
+
  
     /// The main run loop entered at the end of the file.
     func run() {
@@ -146,22 +174,55 @@ struct HelloPhotogrammetry: ParsableCommand {
         sampleOrdering.map { configuration.sampleOrdering = $0 }
         featureSensitivity.map { configuration.featureSensitivity = $0 }
 	configuration.isObjectMaskingEnabled = !disableObjectMasking
-	if #available(macOS 15.0, *), quads {
-		configuration.meshPrimitive = .quad
-	}
+if #available(macOS 15.0, *) {
+    if quads {
+        configuration.meshPrimitive = .quad
+    }
+    if maxPolygons != nil || textureSize != nil || textureFormat != nil || detail == .custom {
+        var spec = PhotogrammetrySession.Configuration.CustomDetailSpecification()
+        if let maxPolygons = maxPolygons {
+            spec.maximumPolygonCount = maxPolygons
+        }
+        if let size = textureSize?.lowercased() {
+            switch size {
+            case "1k", "1024": spec.maximumTextureDimension = .oneK
+            case "2k", "2048": spec.maximumTextureDimension = .twoK
+            case "4k", "4096": spec.maximumTextureDimension = .fourK
+            case "8k", "8192": spec.maximumTextureDimension = .eightK
+            case "16k", "16384": spec.maximumTextureDimension = .sixteenK
+            default:
+                fputs("Warning: Unknown texture size '\(size)', using default.\n", stderr)
+            }
+        }
+        if let fmt = textureFormat?.lowercased() {
+            switch fmt {
+            case "png": spec.textureFormat = .png
+            case "jpg", "jpeg": spec.textureFormat = .jpeg(compressionQuality: 0.9)
+            default:
+                fputs("Warning: Unknown texture format '\(fmt)', using default.\n", stderr)
+            }
+        }
+        configuration.customDetailSpecification = spec
+    }
+}
+
         return configuration
     }
 
     /// Creates a request to use based on the command-line arguments.
     private func makeRequestFromArguments() -> PhotogrammetrySession.Request {
-        let outputUrl = URL(fileURLWithPath: outputFilename)
-        if let detailSetting = detail {
-            return PhotogrammetrySession.Request.modelFile(url: outputUrl, detail: detailSetting)
-        } else {
-            return PhotogrammetrySession.Request.modelFile(url: outputUrl)
-        }
+    	let outputUrl = URL(fileURLWithPath: outputFilename)
+    	if #available(macOS 15.0, *), (maxPolygons != nil || textureSize != nil || textureFormat != nil) {
+    	    return PhotogrammetrySession.Request.modelFile(url: outputUrl, detail: .custom)
+    	}
+    	if let detailSetting = detail {
+    	    return PhotogrammetrySession.Request.modelFile(url: outputUrl, detail: detailSetting)
+    	} else {
+    	    return PhotogrammetrySession.Request.modelFile(url: outputUrl)
+    	}
     }
-    
+
+ 
     /// Called when the the session sends a request completed message.
     private static func handleRequestComplete(request: PhotogrammetrySession.Request,
                                               result: PhotogrammetrySession.Result) {
@@ -207,10 +268,16 @@ extension PhotogrammetrySession.Request.Detail {
             case "medium": self = .medium
             case "full": self = .full
             case "raw": self = .raw
-            default: throw IllegalOption.invalidDetail(detail)
-        }
+	    case "custom":
+	        if #available(macOS 15.0, *) {
+	            self = .custom
+	        } else {
+	            throw IllegalOption.invalidDetail(detail)
+	        }
+             default: throw IllegalOption.invalidDetail(detail)
+         }
     }
-}
+} 	
 
 @available(macOS 12.0, *)
 extension PhotogrammetrySession.Configuration.SampleOrdering {
