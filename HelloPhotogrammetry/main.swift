@@ -98,6 +98,16 @@ private var checkpointDir: String?
             help: "Path to cfg file of key=value defaults, ofet ~/.Hellophotogrammetry.cfg")
     private var config: String?
     
+    @Option(name: .long,
+            parsing: .next,
+            help: "Author name for model meta data")
+    private var author: String?
+    
+    @Option(name: .long,
+            parsing: .next,
+            help: "Copyright for model meta data")
+    private var copyright: String?
+    
 mutating func validate() throws {
     if posesOnly && colmapDir == nil {
         throw ValidationError("--poses-only requires --colmap-dir <path>.")
@@ -158,7 +168,13 @@ mutating func validate() throws {
             Foundation.exit(1)
         }
         
-                let exportColmapDir = colmapDir
+        let exportColmapDir = colmapDir
+        
+        let targetOutputFilename = outputFilename
+        let isPosesOnly = posesOnly
+        let metaAuthor = author
+        let metaCopyright = copyright
+        
         let waiter = Task {
             var capturedPoses: Any? = nil
             var capturedPointCloud: Any? = nil
@@ -178,6 +194,15 @@ mutating func validate() throws {
                                 }
                             }
                             logger.log("Processing is complete!")
+                        if !isPosesOnly, let outPath = targetOutputFilename {
+                            do {
+                                try MetadataEmbedder.embed(outputPath: outPath,
+                                                           author: metaAuthor,
+                                                           copyright: metaCopyright)
+                            } catch {
+                                fputs("Warning: Failed to embed metadata: \(error.localizedDescription)\n", stderr)
+                            }
+                        }
                             Foundation.exit(0)
                         case .requestError(let request, let error):
                             logger.error("Request \(String(describing: request)) had an error: \(String(describing: error))")
@@ -613,6 +638,135 @@ private enum ColmapExporter {
     }
 }
 
+// MARK: - Output Metadata Embedder (OBJ / MTL / USDA / USDZ)
+
+private enum MetadataEmbedder {
+    static let generatorTag = "HelloPhotogrammetry (Apple RealityKit Object Capture)"
+
+    static func embed(outputPath: String, author: String?, copyright: String?) throws {
+        let outUrl = URL(fileURLWithPath: outputPath)
+        let fm = FileManager.default
+
+        if outUrl.pathExtension.lowercased() == "usdz" {
+            try embedInUSDZ(usdzUrl: outUrl, author: author, copyright: copyright)
+            return
+        }
+
+        // Unpacked folder export (.obj, .mtl, .usda, + textures)
+        var isDir: ObjCBool = false
+        guard fm.fileExists(atPath: outUrl.path, isDirectory: &isDir), isDir.boolValue else { return }
+
+        let files = try fm.contentsOfDirectory(at: outUrl, includingPropertiesForKeys: nil)
+        for fileUrl in files {
+            switch fileUrl.pathExtension.lowercased() {
+            case "obj", "mtl":
+                try prependHashComments(to: fileUrl, author: author, copyright: copyright)
+            case "usda":
+                try injectUSDAStageMetadata(to: fileUrl, author: author, copyright: copyright)
+            default:
+                break
+            }
+        }
+    }
+
+    private static func prependHashComments(to fileUrl: URL, author: String?, copyright: String?) throws {
+        let original = try String(contentsOf: fileUrl, encoding: .utf8)
+        var headerLines = ["# Generator: \(generatorTag)"]
+        if let author = author, !author.isEmpty {
+            headerLines.append("# Author: \(author)")
+        }
+        if let copyright = copyright, !copyright.isEmpty {
+            headerLines.append("# Copyright: \(copyright)")
+        }
+        let updated = headerLines.joined(separator: "\n") + "\n" + original
+        try updated.write(to: fileUrl, atomically: true, encoding: .utf8)
+    }
+
+    private static func injectUSDAStageMetadata(to fileUrl: URL, author: String?, copyright: String?) throws {
+        var content = try String(contentsOf: fileUrl, encoding: .utf8)
+        let metaBlock = buildUSDAMetadataEntries(author: author, copyright: copyright)
+
+        if let openParen = content.range(of: "(\n") {
+            content.insert(contentsOf: metaBlock + "\n", at: openParen.upperBound)
+        } else if let firstNewline = content.firstIndex(of: "\n") {
+            let header = "(\n\(metaBlock)\n)\n"
+            content.insert(contentsOf: header, at: content.index(after: firstNewline))
+        }
+        try content.write(to: fileUrl, atomically: true, encoding: .utf8)
+    }
+
+    private static func embedInUSDZ(usdzUrl: URL, author: String?, copyright: String?) throws {
+        let fm = FileManager.default
+        let tempWork = fm.temporaryDirectory.appendingPathComponent("hp_meta_\(UUID().uuidString)", isDirectory: true)
+        try fm.createDirectory(at: tempWork, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: tempWork) }
+
+        // Unzip existing .usdz archive
+        let unzip = Process()
+        unzip.executableURL = URL(fileURLWithPath: "/usr/bin/unzip")
+        unzip.arguments = ["-q", usdzUrl.path, "-d", tempWork.path]
+        try unzip.run()
+        unzip.waitUntilExit()
+        guard unzip.terminationStatus == 0 else { return }
+
+        let extracted = try fm.contentsOfDirectory(at: tempWork, includingPropertiesForKeys: nil)
+        guard let rootUsd = extracted.first(where: { ["usdc", "usda", "usd"].contains($0.pathExtension.lowercased()) }) else {
+            return
+        }
+
+        // Create lightweight root .usda wrapper carrying stage metadata + subLayering the RealityKit mesh
+        let metaEntries = buildUSDAMetadataEntries(author: author, copyright: copyright)
+        let wrapperUSDA = """
+        #usda 1.0
+        (
+        \(metaEntries)
+            defaultPrim = "Root"
+            metersPerUnit = 1
+            upAxis = "Y"
+            subLayers = [
+                @./\(rootUsd.lastPathComponent)@
+            ]
+        )
+        """
+        let wrapperUrl = tempWork.appendingPathComponent("stamped_root.usda")
+        try wrapperUSDA.write(to: wrapperUrl, atomically: true, encoding: .utf8)
+
+        // Repackage into .usdz using macOS's built-in usdzip (maintains 64-byte alignment)
+        let newUsdz = tempWork.appendingPathComponent("stamped.usdz")
+        let usdzip = Process()
+        usdzip.executableURL = URL(fileURLWithPath: "/usr/bin/xcrun")
+        usdzip.arguments = ["usdzip", newUsdz.path, wrapperUrl.path]
+        try usdzip.run()
+        usdzip.waitUntilExit()
+
+        if usdzip.terminationStatus == 0, fm.fileExists(atPath: newUsdz.path) {
+            try fm.removeItem(at: usdzUrl)
+            try fm.moveItem(at: newUsdz, to: usdzUrl)
+        }
+    }
+
+    private static func buildUSDAMetadataEntries(author: String?, copyright: String?) -> String {
+        let esc = { (s: String) in s.replacingOccurrences(of: "\"", with: "\\\"") }
+        var docParts = ["Created by \(generatorTag)"]
+        var customData = ["        string generator = \"\(esc(generatorTag))\""]
+
+        if let author = author, !author.isEmpty {
+            docParts.append("Author: \(author)")
+            customData.append("        string author = \"\(esc(author))\"")
+        }
+        if let copyright = copyright, !copyright.isEmpty {
+            docParts.append("Copyright: \(copyright)")
+            customData.append("        string copyright = \"\(esc(copyright))\"")
+        }
+
+        return """
+            doc = "\(esc(docParts.joined(separator: " | ")))"
+            customLayerData = {
+        \(customData.joined(separator: "\n"))
+            }
+        """
+    }
+}
 
 // MARK: - Main
 
