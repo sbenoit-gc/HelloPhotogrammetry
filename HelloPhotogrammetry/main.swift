@@ -25,7 +25,9 @@ struct HelloPhotogrammetry: ParsableCommand {
     private typealias Request = PhotogrammetrySession.Request
     
     public static let configuration = CommandConfiguration(
-        abstract: "Reconstructs 3D USDZ model from a folder of images.")
+        abstract: "Reconstructs 3D USDZ model from a folder of images.",
+        version: "2.0.0"
+        )
     
     @Argument(help: "The local input file folder of images.")
     private var inputFolder: String
@@ -431,7 +433,7 @@ private enum ConfigLoader {
         let cliArgs = Array(CommandLine.arguments.dropFirst())
         
         // Skip config injection when user only asks for --help / -h
-        if cliArgs.contains("-h") || cliArgs.contains("--help") {
+        if cliArgs.contains("-h") || cliArgs.contains("--help") || cliArgs.contains("--version") {
             return cliArgs
         }
         
