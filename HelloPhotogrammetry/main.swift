@@ -93,7 +93,10 @@ private var colmapDir: String?
         help: "Folder for intermediatery cache reconstruction data ")
 private var checkpointDir: String?
     
-    
+@Option(name: .long,
+            parsing: .next,
+            help: "Path to cfg file of key=value defaults, ofet ~/.Hellophotogrammetry.cfg")
+    private var config: String?
     
 mutating func validate() throws {
     if posesOnly && colmapDir == nil {
@@ -394,6 +397,92 @@ extension PhotogrammetrySession.Configuration.FeatureSensitivity {
     }
 }
 
+
+// MARK: - User Config File Loader
+
+private enum ConfigLoader {
+    
+    static func mergedArguments() -> [String] {
+        let cliArgs = Array(CommandLine.arguments.dropFirst())
+        
+        // Skip config injection when user only asks for --help / -h
+        if cliArgs.contains("-h") || cliArgs.contains("--help") {
+            return cliArgs
+        }
+        
+        let configUrl = resolveConfigURL(from: cliArgs)
+        guard FileManager.default.fileExists(atPath: configUrl.path),
+              let contents = try? String(contentsOf: configUrl, encoding: .utf8) else {
+            return cliArgs
+        }
+        
+        let configArgs = parseConfig(contents)
+        
+        // Separate positional arguments from CLI flags so config flags insert
+        // cleanly before explicit CLI flags (allowing CLI flags to override config)
+        return configArgs + cliArgs
+    }
+    
+    private static func resolveConfigURL(from cliArgs: [String]) -> URL {
+        if let idx = cliArgs.firstIndex(of: "--config"), idx + 1 < cliArgs.count {
+            let expanded = (cliArgs[idx + 1] as NSString).expandingTildeInPath
+            return URL(fileURLWithPath: expanded)
+        }
+        if let eqArg = cliArgs.first(where: { $0.hasPrefix("--config=") }) {
+            let raw = String(eqArg.dropFirst("--config=".count))
+            let expanded = (raw as NSString).expandingTildeInPath
+            return URL(fileURLWithPath: expanded)
+        }
+        let defaultPath = ("~/.HelloPhotogrammetry.cfg" as NSString).expandingTildeInPath
+        return URL(fileURLWithPath: defaultPath)
+    }
+    
+    private static func parseConfig(_ contents: String) -> [String] {
+        var args: [String] = []
+        let boolFlags: Set<String> = [
+            "disable-object-masking",
+            "quads",
+            "poses-only"
+        ]
+        
+        for rawLine in contents.components(separatedBy: .newlines) {
+            let trimmed = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmed.isEmpty || trimmed.hasPrefix("#") || trimmed.hasPrefix(";") {
+                continue
+            }
+            guard let eqIdx = trimmed.firstIndex(of: "=") else { continue }
+            
+            let key = trimmed[..<eqIdx]
+                .trimmingCharacters(in: .whitespaces)
+                .lowercased()
+            var val = trimmed[trimmed.index(after: eqIdx)...]
+                .trimmingCharacters(in: .whitespaces)
+            
+            // Strip optional surrounding quotes
+            if (val.hasPrefix("\"") && val.hasSuffix("\"")) ||
+               (val.hasPrefix("'") && val.hasSuffix("'")), val.count >= 2 {
+                val = String(val.dropFirst().dropLast())
+            }
+            if val.isEmpty { continue }
+            
+            if boolFlags.contains(key) {
+                switch val.lowercased() {
+                case "true", "yes", "1", "on":
+                    args.append("--\(key)")
+                default:
+                    break
+                }
+            } else {
+                let expandedVal = (val as NSString).expandingTildeInPath
+                args.append("--\(key)")
+                args.append(expandedVal)
+            }
+        }
+        return args
+    }
+}
+
+
 // MARK: - COLMAP Sparse Exporter
 
 @available(macOS 15.0, *)
@@ -528,8 +617,9 @@ private enum ColmapExporter {
 // MARK: - Main
 
 // Run the program until completion.
+
 if #available(macOS 12.0, *) {
-    HelloPhotogrammetry.main()
+    HelloPhotogrammetry.main(ConfigLoader.mergedArguments())
 } else {
     fatalError("Requires minimum macOS 12.0!")
 }
