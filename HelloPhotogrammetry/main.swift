@@ -10,6 +10,9 @@ import Foundation
 import os
 import RealityKit
 import Metal
+import ImageIO
+import simd
+
 
 private let logger = Logger(subsystem: "com.apple.sample.photogrammetry",
                             category: "HelloPhotogrammetry")
@@ -27,8 +30,8 @@ struct HelloPhotogrammetry: ParsableCommand {
     @Argument(help: "The local input file folder of images.")
     private var inputFolder: String
     
-    @Argument(help: "Full path to the USDZ output file.")
-    private var outputFilename: String
+    @Argument(help: "Full path to the USDZ output file (optional when --posses-only is used).")
+    private var outputFilename: String?
     
     @Option(name: .shortAndLong,
             parsing: .next,
@@ -70,8 +73,24 @@ private var textureSize: String?
         parsing: .next,
         help: "Texture mage format for custom detail mode {png, jpeg}.")
 private var textureFormat: String?
+    
+@Option(name: .long,
+    parsing: .next,
+        help: "Folder to export COLMAP sparse files to")
+private var colmapDir: String?
+
+@Flag(name: .long,
+          help: "Export only camera poses and sparse point cloud (requires --colmap-dir).")
+    private var posesOnly: Bool = false
 
 mutating func validate() throws {
+    if posesOnly && colmapDir == nil {
+        throw ValidationError("--poses-only requires --colmap-dir <path>.")
+    }
+    if !posesOnly && outputFilename == nil {
+        throw ValidationError("Missing expected argument '<output-filename>' (or pass --poses-only).")
+    }
+
     let hasCustomFlag = (maxPolygons != nil || textureSize != nil || textureFormat != nil)
     if hasCustomFlag, let detail = detail {
         if #available(macOS 15.0, *) {
@@ -110,17 +129,43 @@ mutating func validate() throws {
             Foundation.exit(1)
         }
         
+                let exportColmapDir = colmapDir
         let waiter = Task {
+            var capturedPoses: Any? = nil
+            var capturedPointCloud: Any? = nil
             do {
                 for try await output in session.outputs {
                     switch output {
                         case .processingComplete:
+                        if #available(macOS 15.0, *), let dirPath = exportColmapDir {
+                                do {
+                                    try ColmapExporter.export(poses: capturedPoses as? PhotogrammetrySession.Poses,
+                                                              pointCloud: capturedPointCloud as? PhotogrammetrySession.PointCloud,
+                                                              toDirectoryPath: dirPath)
+                                    print("COLMAP sparse files written to: \(dirPath)")
+                                } catch {
+                                    fputs("Error exporting COLMAP files: \(error)\n", stderr)
+                                    Foundation.exit(1)
+                                }
+                            }
                             logger.log("Processing is complete!")
                             Foundation.exit(0)
                         case .requestError(let request, let error):
                             logger.error("Request \(String(describing: request)) had an error: \(String(describing: error))")
                         case .requestComplete(let request, let result):
-                            HelloPhotogrammetry.handleRequestComplete(request: request, result: result)
+                            switch result {
+                            case .modelFile(let url):
+                                logger.log("\tmodelFile available at url=\(url)")
+                            case .poses(let poses):
+                                logger.log("\tposes received (\(poses.posesBySample.count) samples)")
+                                capturedPoses = poses
+                            case .pointCloud(let pointCloud):
+                            logger.log("\tpointCloud received (\(pointCloud.points.count) points)")
+                            capturedPointCloud = pointCloud
+                        default:
+                            logger.warning("\tUnexpected result for \(String(describing: request))")
+                        }
+
                         case .requestProgress(let request, let fractionComplete):
                             HelloPhotogrammetry.handleRequestProgress(request: request,
                                                                       fractionComplete: fractionComplete)
@@ -155,9 +200,9 @@ mutating func validate() throws {
             // Run the main process call on the request, then enter the main run
             // loop until you get the published completion event or error.
             do {
-                let request = makeRequestFromArguments()
-                logger.log("Using request: \(String(describing: request))")
-                try session.process(requests: [ request ])
+                let requests = makeRequestsFromArguments()
+                logger.log("Using requests: \(String(describing: requests))")
+                try session.process(requests: requests )
                 // Enter the infinite loop dispatcher used to process asynchronous
                 // blocks on the main queue. You explicitly exit above to stop the loop.
                 RunLoop.main.run()
@@ -210,16 +255,26 @@ if #available(macOS 15.0, *) {
     }
 
     /// Creates a request to use based on the command-line arguments.
-    private func makeRequestFromArguments() -> PhotogrammetrySession.Request {
-    	let outputUrl = URL(fileURLWithPath: outputFilename)
-    	if #available(macOS 15.0, *), (maxPolygons != nil || textureSize != nil || textureFormat != nil) {
-    	    return PhotogrammetrySession.Request.modelFile(url: outputUrl, detail: .custom)
-    	}
-    	if let detailSetting = detail {
-    	    return PhotogrammetrySession.Request.modelFile(url: outputUrl, detail: detailSetting)
-    	} else {
-    	    return PhotogrammetrySession.Request.modelFile(url: outputUrl)
-    	}
+    private func makeRequestsFromArguments() -> [PhotogrammetrySession.Request] {
+        var requests: [PhotogrammetrySession.Request] = []
+        
+        if !posesOnly, let outPath = outputFilename {
+            let outputUrl = URL(fileURLWithPath: outPath)
+            if #available(macOS 15.0, *), (maxPolygons != nil || textureSize != nil || textureFormat != nil) {
+                requests.append(.modelFile(url: outputUrl, detail: .custom))
+            } else if let detailSetting = detail {
+                requests.append(.modelFile(url: outputUrl, detail: detailSetting))
+            } else {
+                requests.append(.modelFile(url: outputUrl))
+            }
+        }
+        
+        if #available(macOS 15.0, *), colmapDir != nil {
+            requests.append(.poses)
+            requests.append(.pointCloud)
+        }
+        
+        return requests
     }
 
  
@@ -305,6 +360,137 @@ extension PhotogrammetrySession.Configuration.FeatureSensitivity {
         }
     }
 }
+
+// MARK: - COLMAP Sparse Exporter
+
+@available(macOS 15.0, *)
+private enum ColmapExporter {
+    
+    private struct CameraKey: Hashable {
+        let width: Int
+        let height: Int
+        let fx: Double
+        let fy: Double
+        let cx: Double
+        let cy: Double
+    }
+    
+    static func export(poses: PhotogrammetrySession.Poses?,
+                       pointCloud: PhotogrammetrySession.PointCloud?,
+                       toDirectoryPath directoryPath: String) throws {
+        guard let poses = poses, !poses.posesBySample.isEmpty else {
+            throw ValidationError("No camera poses were returned by PhotogrammetrySession.")
+        }
+        
+        let outDir = URL(fileURLWithPath: directoryPath, isDirectory: true)
+        try FileManager.default.createDirectory(at: outDir, withIntermediateDirectories: true)
+        
+        // Convert RealityKit (Y-up, -Z forward) c2w -> COLMAP (Y-down, +Z forward) c2w
+        let rkToColmapAxes = simd_float4x4(diagonal: SIMD4<Float>(1, -1, -1, 1))
+        
+        var cameraIdByKey: [CameraKey: Int] = [:]
+        var orderedCameras: [(id: Int, key: CameraKey)] = []
+        var imageLines: [String] = []
+        var nextImageID = 1
+        
+        for sampleID in poses.posesBySample.keys.sorted() {
+            guard let pose = poses.posesBySample[sampleID] else { continue }
+            
+            let imageUrl = poses.urlsBySample[sampleID]
+            let imageName = imageUrl?.lastPathComponent ?? String(format: "frame_%05d.jpg", sampleID)
+            let info = imageUrl.flatMap { readImageInfo(url: $0) }
+            let w = Double(info?.width ?? 1920)
+            let h = Double(info?.height ?? 1080)
+            let fx: Double
+            if let f35 = info?.focalLength35mm, f35 > 0 {
+                fx = max(w, h) * (f35 / 36.0)
+            } else {
+                fx = max(w, h)
+            }
+            let fy = fx
+            let cx = w * 0.5
+            let cy = h * 0.5
+
+            let camKey = CameraKey(width: Int(w), height: Int(h), fx: fx, fy: fy, cx: cx, cy: cy)
+            
+            let cameraID: Int
+            if let existingID = cameraIdByKey[camKey] {
+                cameraID = existingID
+            } else {
+                cameraID = orderedCameras.count + 1
+                cameraIdByKey[camKey] = cameraID
+                orderedCameras.append((id: cameraID, key: camKey))
+            }
+            
+            let c2wColmap = simd_mul(pose.transform.matrix, rkToColmapAxes)
+            let w2cColmap = simd_inverse(c2wColmap)
+            let rot3x3 = simd_float3x3(
+                SIMD3<Float>(w2cColmap.columns.0.x, w2cColmap.columns.0.y, w2cColmap.columns.0.z),
+                SIMD3<Float>(w2cColmap.columns.1.x, w2cColmap.columns.1.y, w2cColmap.columns.1.z),
+                SIMD3<Float>(w2cColmap.columns.2.x, w2cColmap.columns.2.y, w2cColmap.columns.2.z)
+            )
+            let q = simd_quatf(rot3x3)
+            let t = w2cColmap.columns.3
+            
+            let line1 = String(format: "%d %.9f %.9f %.9f %.9f %.9f %.9f %.9f %d %@",
+                               nextImageID,
+                               Double(q.real), Double(q.imag.x), Double(q.imag.y), Double(q.imag.z),
+                               Double(t.x), Double(t.y), Double(t.z),
+                               cameraID, imageName)
+            imageLines.append(line1)
+            imageLines.append("")
+            nextImageID += 1
+        }
+        
+        // 1. cameras.txt
+        var camerasTxt = "# Camera list with one line of data per camera:\n"
+        camerasTxt += "#   CAMERA_ID, MODEL, WIDTH, HEIGHT, PARAMS[]\n"
+        camerasTxt += "# Number of cameras: \(orderedCameras.count)\n"
+        for cam in orderedCameras {
+            camerasTxt += String(format: "%d PINHOLE %d %d %.6f %.6f %.6f %.6f\n",
+                                 cam.id, cam.key.width, cam.key.height,
+                                 cam.key.fx, cam.key.fy, cam.key.cx, cam.key.cy)
+        }
+        try camerasTxt.write(to: outDir.appendingPathComponent("cameras.txt"), atomically: true, encoding: .utf8)
+        
+        // 2. images.txt
+        var imagesTxt = "# Image list with two lines of data per image:\n"
+        imagesTxt += "#   IMAGE_ID, QW, QX, QY, QZ, TX, TY, TZ, CAMERA_ID, NAME\n"
+        imagesTxt += "#   POINTS2D[] as (X, Y, POINT3D_ID)\n"
+        imagesTxt += "# Number of images: \(nextImageID - 1), mean observations per image: 0\n"
+        imagesTxt += imageLines.joined(separator: "\n") + "\n"
+        try imagesTxt.write(to: outDir.appendingPathComponent("images.txt"), atomically: true, encoding: .utf8)
+        
+        // 3. points3D.txt
+        let points = pointCloud?.points ?? []
+        var pointsTxt = "# 3D point list with one line of data per point:\n"
+        pointsTxt += "#   POINT3D_ID, X, Y, Z, R, G, B, ERROR, TRACK[] as (IMAGE_ID, POINT2D_INDEX)\n"
+        pointsTxt += "# Number of points: \(points.count), mean track length: 0\n"
+        for (idx, pt) in points.enumerated() {
+            let p = pt.position
+            let c = pt.color
+            pointsTxt += String(format: "%d %.6f %.6f %.6f %d %d %d 0\n",
+                                idx + 1, Double(p.x), Double(p.y), Double(p.z),
+                                Int(c.x), Int(c.y), Int(c.z))
+        }
+        try pointsTxt.write(to: outDir.appendingPathComponent("points3D.txt"), atomically: true, encoding: .utf8)
+    }
+    
+    private static func readImageInfo(url: URL) -> (width: Int, height: Int, focalLength35mm: Double?)? {
+        guard let source = CGImageSourceCreateWithURL(url as CFURL, nil),
+              let props = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
+              let w = props[kCGImagePropertyPixelWidth] as? Int,
+              let h = props[kCGImagePropertyPixelHeight] as? Int else {
+            return nil
+        }
+        let exif = props[kCGImagePropertyExifDictionary] as? [CFString: Any]
+//        let f35 = exif?[kCGImagePropertyExifFocalLenIn35mmFilm] as? Double
+        let f35 = (exif?[kCGImagePropertyExifFocalLenIn35mmFilm] as? NSNumber)?.doubleValue
+
+        return (w, h, f35)
+    }
+}
+
 
 // MARK: - Main
 
