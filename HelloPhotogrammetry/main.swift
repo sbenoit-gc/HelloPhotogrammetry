@@ -83,6 +83,18 @@ private var colmapDir: String?
           help: "Export only camera poses and sparse point cloud (requires --colmap-dir).")
     private var posesOnly: Bool = false
 
+@Option(name: .long,
+        parsing: .next,
+        help: "Folder to dump temp files in, overrides TMPDIR env var")
+    private var tempDir: String?
+    
+@Option(name: .long,
+        parsing: .next,
+        help: "Folder for intermediatery cache reconstruction data ")
+private var checkpointDir: String?
+    
+    
+    
 mutating func validate() throws {
     if posesOnly && colmapDir == nil {
         throw ValidationError("--poses-only requires --colmap-dir <path>.")
@@ -112,6 +124,20 @@ mutating func validate() throws {
         }
         
         let inputFolderUrl = URL(fileURLWithPath: inputFolder, isDirectory: true)
+        
+        if let tempDir = tempDir {
+            let tempUrl = URL(fileURLWithPath: tempDir, isDirectory: true)
+            try? FileManager.default.createDirectory(at: tempUrl, withIntermediateDirectories: true)
+                setenv("TMPDIR", tempUrl.path, 1)
+                logger.log("Using custom TMPDIR: \(tempUrl.path)")
+            if getenv("HP_TMPDIR_APPLIED") == nil {
+                setenv("TMPDIR", tempUrl.path, 1)
+                setenv("HP_TMPDIR_APPLIED", "1", 1)
+                execv(CommandLine.arguments[0], CommandLine.unsafeArgv)
+            }
+
+        }
+        
         let configuration = makeConfigurationFromArguments()
         logger.log("Using configuration: \(String(describing: configuration))")
         
@@ -220,6 +246,13 @@ mutating func validate() throws {
         featureSensitivity.map { configuration.featureSensitivity = $0 }
 	configuration.isObjectMaskingEnabled = !disableObjectMasking
 if #available(macOS 15.0, *) {
+    
+    if let checkpointDir = checkpointDir {
+        let cpUrl = URL(fileURLWithPath: checkpointDir, isDirectory: true)
+        try? FileManager.default.createDirectory(at: cpUrl, withIntermediateDirectories: true)
+        configuration.checkpointDirectory = cpUrl
+    }
+    
     if quads {
         configuration.meshPrimitive = .quad
     }
