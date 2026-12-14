@@ -26,7 +26,7 @@ struct HelloPhotogrammetry: ParsableCommand {
     
     public static let configuration = CommandConfiguration(
         abstract: "Reconstructs 3D USDZ model from a folder of images.",
-        version: "2.0.0"
+        version: "2.0.1"
         )
     
     @Argument(help: "The local input file folder of images.")
@@ -177,12 +177,27 @@ mutating func validate() throws {
         let metaAuthor = author
         let metaCopyright = copyright
         
+        let runStartTime = Date()
+        let inputFolderPath = inputFolder
+        
         let waiter = Task {
             var capturedPoses: Any? = nil
             var capturedPointCloud: Any? = nil
+            var skippedSampleCount = 0
+            var invalidSampleCount = 0
+            var alignedImageCount: Int? = nil
+            var sparsePointCount: Int? = nil
+            
             do {
                 for try await output in session.outputs {
                     switch output {
+                        case .invalidSample(let id, let reason):
+                            invalidSampleCount += 1
+                            logger.warning("Invalid Sample! id=\(id) reason=\"\(reason)\"")
+                        case .skippedSample(let id):
+                            skippedSampleCount += 1
+                            logger.warning("Sample id=\(id) was skipped by processing.")
+
                         case .processingComplete:
                         if #available(macOS 15.0, *), let dirPath = exportColmapDir {
                                 do {
@@ -205,7 +220,38 @@ mutating func validate() throws {
                                 fputs("Warning: Failed to embed metadata: \(error.localizedDescription)\n", stderr)
                             }
                         }
-                            Foundation.exit(0)
+                        let elapsed = Date().timeIntervalSince(runStartTime)
+                        let validExts: Set<String> = ["jpg", "jpeg", "png", "heic", "heif", "tif", "tiff"]
+                        let totalInputs = ((try? FileManager.default.contentsOfDirectory(atPath: inputFolderPath)) ?? [])
+                            .filter { !$0.hasPrefix(".") && validExts.contains(($0 as NSString).pathExtension.lowercased()) }
+                            .count
+                        var parts = ["Summary: \(totalInputs) input images"]
+                        if #available(macOS 15.0, *) {
+                            if let poses = capturedPoses as? PhotogrammetrySession.Poses {
+                                parts.append("\(poses.posesBySample.count) aligned")
+                            }
+                            if let cloud = capturedPointCloud as? PhotogrammetrySession.PointCloud {
+                                parts.append("\(cloud.points.count) sparse points")
+                            }
+                        }
+
+                        
+                        if skippedSampleCount > 0 || invalidSampleCount > 0 {
+                            parts.append("\(skippedSampleCount) skipped, \(invalidSampleCount) invalid")
+                        }
+                        if let pts = sparsePointCount {
+                            parts.append("\(pts) sparse points")
+                        }
+                        if !isPosesOnly, let outPath = targetOutputFilename {
+                            parts.append("output=\(outPath)")
+                        }
+                        if let colmap = exportColmapDir {
+                            parts.append("colmap=\(colmap)")
+                        }
+                        parts.append(String(format: "time=%.2fs", elapsed))
+                        print(parts.joined(separator: " | "))
+
+                        Foundation.exit(0)
                         case .requestError(let request, let error):
                             logger.error("Request \(String(describing: request)) had an error: \(String(describing: error))")
                         case .requestComplete(let request, let result):
@@ -215,9 +261,11 @@ mutating func validate() throws {
                             case .poses(let poses):
                                 logger.log("\tposes received (\(poses.posesBySample.count) samples)")
                                 capturedPoses = poses
+                                alignedImageCount = poses.posesBySample.count
                             case .pointCloud(let pointCloud):
                             logger.log("\tpointCloud received (\(pointCloud.points.count) points)")
                             capturedPointCloud = pointCloud
+                                
                         default:
                             logger.warning("\tUnexpected result for \(String(describing: request))")
                         }
@@ -227,10 +275,7 @@ mutating func validate() throws {
                                                                       fractionComplete: fractionComplete)
                         case .inputComplete:  // data ingestion only!
                             logger.log("Data ingestion is complete.  Beginning processing...")
-                        case .invalidSample(let id, let reason):
-                            logger.warning("Invalid Sample! id=\(id)  reason=\"\(reason)\"")
-                        case .skippedSample(let id):
-                            logger.warning("Sample id=\(id) was skipped by processing.")
+                        
                         case .automaticDownsampling:
                             logger.warning("Automatic downsampling was applied!")
                         case .processingCancelled:
