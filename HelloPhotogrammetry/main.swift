@@ -918,9 +918,11 @@ private enum MetadataEmbedder {
 
         // Repackage into .usdz using macOS's built-in usdzip (maintains 64-byte alignment)
         let newUsdz = tempWork.appendingPathComponent("stamped.usdz")
+        let allItems = ["stamped_root.usda"] + extracted.map { $0.lastPathComponent }
         let usdzip = Process()
         usdzip.executableURL = URL(fileURLWithPath: "/usr/bin/xcrun")
-        usdzip.arguments = ["usdzip", newUsdz.path, wrapperUrl.path]
+        usdzip.currentDirectoryURL = tempWork
+        usdzip.arguments = ["usdzip", "stamped.usdz"] + allItems
         try usdzip.run()
         usdzip.waitUntilExit()
 
