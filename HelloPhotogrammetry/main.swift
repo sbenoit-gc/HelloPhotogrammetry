@@ -13,6 +13,8 @@ import Metal
 import ImageIO
 import simd
 import UniformTypeIdentifiers
+import Vision
+import CoreImage
 
 
 private let logger = Logger(subsystem: "com.apple.sample.photogrammetry",
@@ -88,6 +90,10 @@ private var colmapDir: String?
     private var imageFormat: String?
 
 @Flag(name: .long,
+    help: "Export the foreground masks in the colmap masks folder")
+    private var exportMasks: Bool = false
+
+@Flag(name: .long,
           help: "Export only camera poses and sparse point cloud (requires --colmap-dir).")
     private var posesOnly: Bool = false
 
@@ -126,6 +132,10 @@ mutating func validate() throws {
 
     if let imgFmt = imageFormat?.lowercased(), !["jpg", "jpeg", "png"].contains(imgFmt) {
         throw ValidationError("Invalid --image-format '\(imgFmt)'. Must be 'jpg' or 'png'.")
+    }
+    
+    if exportMasks && colmapDir == nil {
+        throw ValidationError("--export-masks requires --colmap-dir to be specified.")
     }
 
     let hasCustomFlag = (maxPolygons != nil || textureSize != nil || textureFormat != nil)
@@ -189,8 +199,10 @@ mutating func validate() throws {
         
         let runStartTime = Date()
         let inputFolderPath = inputFolder
-        let colmapImageFormat = imageFormat
         
+        let colmapImageFormat = imageFormat
+        let shouldExportMasks = exportMasks
+    
         
         let waiter = Task {
             var capturedPoses: Any? = nil
@@ -216,7 +228,8 @@ mutating func validate() throws {
                                     try ColmapExporter.export(poses: capturedPoses as? PhotogrammetrySession.Poses,
                                                               pointCloud: capturedPointCloud as? PhotogrammetrySession.PointCloud,
                                                               toDirectoryPath: dirPath,
-                                                              imageFormat: colmapImageFormat)
+                                                              imageFormat: colmapImageFormat,
+                                                              exportMasks: shouldExportMasks)
                                     print("COLMAP sparse files written to: \(dirPath)")
                                 } catch {
                                     fputs("Error exporting COLMAP files: \(error)\n", stderr)
@@ -585,12 +598,13 @@ private enum ColmapExporter {
     static func export(poses: PhotogrammetrySession.Poses?,
                        pointCloud: PhotogrammetrySession.PointCloud?,
                        toDirectoryPath dirPath: String,
-                       imageFormat: String? = nil) throws {
+                       imageFormat: String? = nil,
+                       exportMasks: Bool = false ) throws {
         guard let poses = poses else { return }
         let fm = FileManager.default
         let outDir = URL(fileURLWithPath: dirPath, isDirectory: true)
         try fm.createDirectory(at: outDir, withIntermediateDirectories: true)
-
+       
         // Resolve sibling images/ folder (e.g. <dataset>/sparse/0 -> <dataset>/images)
         let datasetRoot: URL
         if outDir.lastPathComponent == "0" && outDir.deletingLastPathComponent().lastPathComponent == "sparse" {
@@ -600,6 +614,13 @@ private enum ColmapExporter {
         }
         let imagesOutDir = datasetRoot.appendingPathComponent("images", isDirectory: true)
         try fm.createDirectory(at: imagesOutDir, withIntermediateDirectories: true)
+        
+        let masksOutDir = datasetRoot.appendingPathComponent("masks", isDirectory: true)
+        if exportMasks {
+            try fm.createDirectory(at: masksOutDir, withIntermediateDirectories: true)
+        }
+
+        
 
         let usePNG = (imageFormat?.lowercased() == "png")
         let targetExt = usePNG ? "png" : "jpg"
@@ -626,7 +647,13 @@ private enum ColmapExporter {
 
             if let srcUrl = imageUrl {
                 try writeBundledImage(from: srcUrl, to: exportedImageUrl, asPNG: usePNG)
+                if exportMasks {
+                    let exportedMaskUrl = masksOutDir.appendingPathComponent(exportedFileName)
+                    try writeForegroundMask(from: srcUrl, to: exportedMaskUrl, asPNG: usePNG)
+                }
             }
+
+            
             
             let info = imageUrl.flatMap { readImageInfo(url: $0) }
             let w = Double(info?.width ?? 1920)
@@ -748,6 +775,51 @@ private enum ColmapExporter {
                           userInfo: [NSLocalizedDescriptionKey: "Failed to finalize image \(dstUrl.lastPathComponent)"])
         }
     }
+    
+    private static func writeForegroundMask(from srcUrl: URL, to dstUrl: URL, asPNG: Bool) throws {
+        guard #available(macOS 14.0, *) else {
+            throw NSError(domain: "ColmapExporter", code: 4,
+                          userInfo: [NSLocalizedDescriptionKey: "--export-masks requires macOS 14.0 or newer."])
+        }
+
+        let request = VNGenerateForegroundInstanceMaskRequest()
+        let handler = VNImageRequestHandler(url: srcUrl, options: [:])
+        try handler.perform([request])
+
+        guard let result = request.results?.first else {
+            throw NSError(domain: "ColmapExporter", code: 5,
+                          userInfo: [NSLocalizedDescriptionKey: "No foreground subject detected in \(srcUrl.lastPathComponent)"])
+        }
+
+        let maskPixelBuffer = try result.generateScaledMaskForImage(
+            forInstances: result.allInstances,
+            from: handler
+        )
+
+        let ciImage = CIImage(cvPixelBuffer: maskPixelBuffer)
+        let context = CIContext(options: nil)
+        guard let cgMask = context.createCGImage(ciImage, from: ciImage.extent) else {
+            throw NSError(domain: "ColmapExporter", code: 6,
+                          userInfo: [NSLocalizedDescriptionKey: "Failed to render mask image for \(srcUrl.lastPathComponent)"])
+        }
+
+        let utType = asPNG ? UTType.png.identifier as CFString : UTType.jpeg.identifier as CFString
+        guard let destination = CGImageDestinationCreateWithURL(dstUrl as CFURL, utType, 1, nil) else {
+            throw NSError(domain: "ColmapExporter", code: 7,
+                          userInfo: [NSLocalizedDescriptionKey: "Failed to create mask destination \(dstUrl.lastPathComponent)"])
+        }
+
+        var options: [CFString: Any] = [:]
+        if !asPNG {
+            options[kCGImageDestinationLossyCompressionQuality] = 0.95
+        }
+        CGImageDestinationAddImage(destination, cgMask, options as CFDictionary)
+        guard CGImageDestinationFinalize(destination) else {
+            throw NSError(domain: "ColmapExporter", code: 8,
+                          userInfo: [NSLocalizedDescriptionKey: "Failed to finalize mask \(dstUrl.lastPathComponent)"])
+        }
+    }
+
 
 }
 
