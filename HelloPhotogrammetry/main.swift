@@ -740,18 +740,30 @@ private enum ColmapExporter {
               let h = props[kCGImagePropertyPixelHeight] as? Int else {
             return nil
         }
-        let exif = props[kCGImagePropertyExifDictionary] as? [CFString: Any]
-//        let f35 = exif?[kCGImagePropertyExifFocalLenIn35mmFilm] as? Double
-        let f35 = (exif?[kCGImagePropertyExifFocalLenIn35mmFilm] as? NSNumber)?.doubleValue
-
-        return (w, h, f35)
+        let orientation = (props[kCGImagePropertyOrientation] as? NSNumber)?.intValue ?? 1
+            let isRotated = [5, 6, 7, 8].contains(orientation)
+            let finalW = isRotated ? h : w
+            let finalH = isRotated ? w : h
+            let exif = props[kCGImagePropertyExifDictionary] as? [CFString: Any]
+            let f35 = (exif?[kCGImagePropertyExifFocalLenIn35mmFilm] as? NSNumber)?.doubleValue
+            return (finalW, finalH, f35)
     }
     
     private static func writeBundledImage(from srcUrl: URL, to dstUrl: URL, asPNG: Bool) throws {
-        guard let source = CGImageSourceCreateWithURL(srcUrl as CFURL, nil),
-              let cgImage = CGImageSourceCreateImageAtIndex(source, 0, nil) else {
+        guard let source = CGImageSourceCreateWithURL(srcUrl as CFURL, nil) else {
+            throw NSError(domain: "ColmapExporter", code: 1,
+                          userInfo: [NSLocalizedDescriptionKey: "Failed to open image \(srcUrl.lastPathComponent)"])
+        }
+
+        // Apply EXIF orientation into actual pixel layout so images/ and masks/ match 1:1
+        guard let ciOriented = CIImage(contentsOf: srcUrl, options: [.applyOrientationProperty: true]) else {
             throw NSError(domain: "ColmapExporter", code: 1,
                           userInfo: [NSLocalizedDescriptionKey: "Failed to decode image \(srcUrl.lastPathComponent)"])
+        }
+        let context = CIContext(options: nil)
+        guard let cgImage = context.createCGImage(ciOriented, from: ciOriented.extent) else {
+            throw NSError(domain: "ColmapExporter", code: 1,
+                          userInfo: [NSLocalizedDescriptionKey: "Failed to render image \(srcUrl.lastPathComponent)"])
         }
 
         let utType = asPNG ? UTType.png.identifier as CFString : UTType.jpeg.identifier as CFString
@@ -760,9 +772,13 @@ private enum ColmapExporter {
                           userInfo: [NSLocalizedDescriptionKey: "Failed to create image destination \(dstUrl.lastPathComponent)"])
         }
 
-        // Carry over original EXIF/TIFF metadata and set 95% quality for JPEG
         var options: [CFString: Any] = [:]
-        if let existingProps = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any] {
+        if var existingProps = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any] {
+            existingProps[kCGImagePropertyOrientation] = 1
+            if var tiff = existingProps[kCGImagePropertyTIFFDictionary] as? [CFString: Any] {
+                tiff[kCGImagePropertyTIFFOrientation] = 1
+                existingProps[kCGImagePropertyTIFFDictionary] = tiff
+            }
             options = existingProps
         }
         if !asPNG {
@@ -775,25 +791,41 @@ private enum ColmapExporter {
                           userInfo: [NSLocalizedDescriptionKey: "Failed to finalize image \(dstUrl.lastPathComponent)"])
         }
     }
-    
+
     private static func writeForegroundMask(from srcUrl: URL, to dstUrl: URL, asPNG: Bool) throws {
         guard #available(macOS 14.0, *) else {
             throw NSError(domain: "ColmapExporter", code: 4,
                           userInfo: [NSLocalizedDescriptionKey: "--export-masks requires macOS 14.0 or newer."])
         }
 
-        let request = VNGenerateForegroundInstanceMaskRequest()
-        let handler = VNImageRequestHandler(url: srcUrl, options: [:])
-        try handler.perform([request])
-
-        guard let result = request.results?.first else {
-            throw NSError(domain: "ColmapExporter", code: 5,
-                          userInfo: [NSLocalizedDescriptionKey: "No foreground subject detected in \(srcUrl.lastPathComponent)"])
+        let (result, activeHandler): (VNInstanceMaskObservation, VNImageRequestHandler) = try autoreleasepool {
+            let request = VNGenerateForegroundInstanceMaskRequest()
+            let handler = VNImageRequestHandler(url: srcUrl, options: [:])
+            do {
+                try handler.perform([request])
+                guard let obs = request.results?.first else {
+                    throw NSError(domain: "ColmapExporter", code: 5,
+                                  userInfo: [NSLocalizedDescriptionKey: "No foreground subject detected in \(srcUrl.lastPathComponent)"])
+                }
+                return (obs, handler)
+            } catch {
+                // Retry on CPU/GPU if Apple Neural Engine is temporarily locked by RealityKit
+                Thread.sleep(forTimeInterval: 0.25)
+                let fallbackRequest = VNGenerateForegroundInstanceMaskRequest()
+                fallbackRequest.usesCPUOnly = true
+                let fallbackHandler = VNImageRequestHandler(url: srcUrl, options: [:])
+                try fallbackHandler.perform([fallbackRequest])
+                guard let fallbackObs = fallbackRequest.results?.first else {
+                    throw NSError(domain: "ColmapExporter", code: 5,
+                                  userInfo: [NSLocalizedDescriptionKey: "No foreground subject detected in \(srcUrl.lastPathComponent)"])
+                }
+                return (fallbackObs, fallbackHandler)
+            }
         }
 
         let maskPixelBuffer = try result.generateScaledMaskForImage(
             forInstances: result.allInstances,
-            from: handler
+            from: activeHandler
         )
 
         let ciImage = CIImage(cvPixelBuffer: maskPixelBuffer)
