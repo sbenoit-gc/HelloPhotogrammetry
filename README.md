@@ -1,19 +1,19 @@
-# HelloPhotogrammetry (v2.0.0)
+# HelloPhotogrammetry (v2.5.0)
 
 An expanded command-line photogrammetry tool for macOS built on Apple's RealityKit `PhotogrammetrySession` API (originally based on Apple's WWDC21 sample code).
 
-In addition to standard `.usdz` and unpacked `.obj`/`.usda`/PBR texture generation, **v2.0.0** exposes newer RealityKit Object Capture capabilities—including object-mask toggling, quad mesh generation, custom polygon/texture budgets, COLMAP sparse data export (`cameras.txt`, `images.txt`, `points3D.txt`) for 3D Gaussian Splatting, persistent config defaults, and embedded model metadata.
+In addition to standard `.usdz` and unpacked `.obj`/`.usda`/PBR texture generation, **v2.5.0** exposes newer RealityKit Object Capture capabilities—including object-mask toggling, quad mesh generation, custom polygon/texture budgets, self-contained COLMAP dataset export (`sparse/0`, upright 95% `.jpg`/`.png` `images/`, and Apple Vision foreground `masks/`) for 3D Gaussian Splatting, persistent config defaults, embedded model metadata, and end-of-run process summaries.
 
 ---
 
 ## Requirements
-* **macOS 12.0+** *(macOS 15.0 Sequoia or newer required for `--quads`, custom detail budgets, and `--checkpoint-dir`)*
+* **macOS 12.0+** *(macOS 14.0+ for `--export-masks`; macOS 15.0 Sequoia or newer for `--quads`, custom detail budgets, and `--checkpoint-dir`)*
 * **Hardware:** Apple Silicon Mac (M1 or newer) **or** an Intel Mac with an AMD GPU with at least **4 GB VRAM**
 
 ---
 
 ## Quick Start (Prebuilt Binary)
-1. Download `HelloPhotogrammetry-v2.0.0-macOS-universal.zip` from the [Releases](https://github.com) page and unzip it.
+1. Download `HelloPhotogrammetry-v2.5.0-macOS-universal.zip` from the [Releases](https://github.com) page and unzip it.
 2. Because the universal binary (`arm64` + `x86_64`) is ad-hoc signed, remove the macOS quarantine flag once before running:
    ```bash
    xattr -d com.apple.quarantine ./HelloPhotogrammetry
@@ -44,7 +44,7 @@ OPTIONS:
                           featureSensitivity {normal, high}  Set to high if the scanned object does not contain a lot of discernible structures, edges or textures.
   --disable-object-masking
                           Disable automatic foreground object masking (useful for full scenes and room scans).
-  --quads                 Quad-based mesh instead of triangles (macOS 15+)
+  --quads                 Quad-based mesh instead of triangles (macOS 14+)
   --max-polygons <max-polygons>
                           Max polygons for custom detail mode, auto-selects custom detail mode (e.g. 500000).
   --texture-size <texture-size>
@@ -53,6 +53,9 @@ OPTIONS:
                           Texture image format for custom detail mode {png, jpeg}.
   --colmap-dir <colmap-dir>
                           Folder to export COLMAP sparse files to
+  --image-format <image-format>
+                          Image format for bundled COLMAP images {jpg, png} (default: jpg at 95% quality).
+  --export-masks          Export foreground subject masks into <colmap-dir>/../masks/ for 3DGS trainers (macOS 14+).
   --poses-only            Export only camera poses and sparse point cloud (requires --colmap-dir).
   --temp-dir <temp-dir>   Folder to dump temp files in, overrides TMPDIR env var
   --checkpoint-dir <checkpoint-dir>
@@ -93,13 +96,24 @@ mkdir -p ./unpacked_model
 ./HelloPhotogrammetry ./my_photos ./unpacked_model -d full --quads
 ```
 
-### 4. Export COLMAP Sparse Data for 3D Gaussian Splatting (Brush / Postshot / gsplat)
-Skips mesh baking and exports `cameras.txt` (with EXIF 35mm-equivalent focal length), `images.txt`, and `points3D.txt`:
+### 4. Export Self-Contained COLMAP Bundle for 3D Gaussian Splatting (Brush / Postshot / gsplat)
+Skips mesh baking, writes `cameras.txt`, `images.txt`, and `points3D.txt`, and automatically converts aligned photos (including `.HEIC` and `.DNG`) into upright 95% `.jpg` files in `./splat_dataset/images/`:
 ```bash
 ./HelloPhotogrammetry ./my_photos \
   --poses-only \
   -o sequential \
   -f high \
+  --colmap-dir ./splat_dataset/sparse/0
+```
+
+### 5. Turntable / Object Splat with Foreground Subject Masks (`--export-masks`)
+Generates matching black-and-white foreground masks via Apple's `Vision` framework into `./splat_dataset/masks/` (or pass `--image-format png` for lossless PNGs and masks) so Brush or Postshot isolates the object without background streaks:
+```bash
+./HelloPhotogrammetry ./object_photos \
+  --poses-only \
+  -o sequential \
+  -f high \
+  --export-masks \
   --colmap-dir ./splat_dataset/sparse/0
 ```
 
@@ -118,7 +132,7 @@ copyright=© 2026 Your Name
 
 ---
 
-## Building from Source
+## Building & Testing from Source
 Requires Xcode 16+ on macOS:
 ```bash
 xcodebuild -project HelloPhotogrammetry.xcodeproj \
@@ -130,6 +144,13 @@ xcodebuild -project HelloPhotogrammetry.xcodeproj \
   CODE_SIGN_IDENTITY="-" \
   CODE_SIGNING_REQUIRED=NO
 ```
+
+### Regression Verification Suite (`verify_all.sh`)
+If you modify the source and want to verify all 8 core workflows (USDZ metadata stamping, quad/unmasked meshes, custom detail budgets, unpacked folder exports, config overrides, custom temp/checkpoint paths, and COLMAP JPG/PNG + mask exports), copy your built binary to `../dist/HelloPhotogrammetry`, place a test photo set at `../test_runs/Rock36Images`, and run:
+```bash
+./verify_all.sh
+```
+Results and per-test logs are saved automatically into a timestamped directory under `../verification_runs/`.
 
 ---
 
