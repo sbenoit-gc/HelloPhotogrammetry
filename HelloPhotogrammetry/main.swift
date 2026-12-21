@@ -12,6 +12,7 @@ import RealityKit
 import Metal
 import ImageIO
 import simd
+import UniformTypeIdentifiers
 
 
 private let logger = Logger(subsystem: "com.apple.sample.photogrammetry",
@@ -26,7 +27,7 @@ struct HelloPhotogrammetry: ParsableCommand {
     
     public static let configuration = CommandConfiguration(
         abstract: "Reconstructs 3D USDZ model from a folder of images.",
-        version: "2.0.1"
+        version: "2.5.0"
         )
     
     @Argument(help: "The local input file folder of images.")
@@ -80,6 +81,11 @@ private var textureFormat: String?
     parsing: .next,
         help: "Folder to export COLMAP sparse files to")
 private var colmapDir: String?
+    
+@Option(name: .long,
+    parsing: .next,
+    help: "Image format for colmap images, defuals jpg, optional png")
+    private var imageFormat: String?
 
 @Flag(name: .long,
           help: "Export only camera poses and sparse point cloud (requires --colmap-dir).")
@@ -116,6 +122,10 @@ mutating func validate() throws {
     }
     if !posesOnly && outputFilename == nil {
         throw ValidationError("Missing expected argument '<output-filename>' (or pass --poses-only).")
+    }
+
+    if let imgFmt = imageFormat?.lowercased(), !["jpg", "jpeg", "png"].contains(imgFmt) {
+        throw ValidationError("Invalid --image-format '\(imgFmt)'. Must be 'jpg' or 'png'.")
     }
 
     let hasCustomFlag = (maxPolygons != nil || textureSize != nil || textureFormat != nil)
@@ -179,6 +189,8 @@ mutating func validate() throws {
         
         let runStartTime = Date()
         let inputFolderPath = inputFolder
+        let colmapImageFormat = imageFormat
+        
         
         let waiter = Task {
             var capturedPoses: Any? = nil
@@ -203,7 +215,8 @@ mutating func validate() throws {
                                 do {
                                     try ColmapExporter.export(poses: capturedPoses as? PhotogrammetrySession.Poses,
                                                               pointCloud: capturedPointCloud as? PhotogrammetrySession.PointCloud,
-                                                              toDirectoryPath: dirPath)
+                                                              toDirectoryPath: dirPath,
+                                                              imageFormat: colmapImageFormat)
                                     print("COLMAP sparse files written to: \(dirPath)")
                                 } catch {
                                     fputs("Error exporting COLMAP files: \(error)\n", stderr)
@@ -571,14 +584,25 @@ private enum ColmapExporter {
     
     static func export(poses: PhotogrammetrySession.Poses?,
                        pointCloud: PhotogrammetrySession.PointCloud?,
-                       toDirectoryPath directoryPath: String) throws {
-        guard let poses = poses, !poses.posesBySample.isEmpty else {
-            throw ValidationError("No camera poses were returned by PhotogrammetrySession.")
+                       toDirectoryPath dirPath: String,
+                       imageFormat: String? = nil) throws {
+        guard let poses = poses else { return }
+        let fm = FileManager.default
+        let outDir = URL(fileURLWithPath: dirPath, isDirectory: true)
+        try fm.createDirectory(at: outDir, withIntermediateDirectories: true)
+
+        // Resolve sibling images/ folder (e.g. <dataset>/sparse/0 -> <dataset>/images)
+        let datasetRoot: URL
+        if outDir.lastPathComponent == "0" && outDir.deletingLastPathComponent().lastPathComponent == "sparse" {
+            datasetRoot = outDir.deletingLastPathComponent().deletingLastPathComponent()
+        } else {
+            datasetRoot = outDir.deletingLastPathComponent()
         }
-        
-        let outDir = URL(fileURLWithPath: directoryPath, isDirectory: true)
-        try FileManager.default.createDirectory(at: outDir, withIntermediateDirectories: true)
-        
+        let imagesOutDir = datasetRoot.appendingPathComponent("images", isDirectory: true)
+        try fm.createDirectory(at: imagesOutDir, withIntermediateDirectories: true)
+
+        let usePNG = (imageFormat?.lowercased() == "png")
+        let targetExt = usePNG ? "png" : "jpg"
         // Convert RealityKit (Y-up, -Z forward) c2w -> COLMAP (Y-down, +Z forward) c2w
         let rkToColmapAxes = simd_float4x4(diagonal: SIMD4<Float>(1, -1, -1, 1))
         
@@ -591,7 +615,19 @@ private enum ColmapExporter {
             guard let pose = poses.posesBySample[sampleID] else { continue }
             
             let imageUrl = poses.urlsBySample[sampleID]
-            let imageName = imageUrl?.lastPathComponent ?? String(format: "frame_%05d.jpg", sampleID)
+            let baseName: String
+            if let srcUrl = imageUrl {
+                baseName = srcUrl.deletingPathExtension().lastPathComponent
+            } else {
+                baseName = String(format: "frame_%05d", sampleID)
+            }
+            let exportedFileName = "\(baseName).\(targetExt)"
+            let exportedImageUrl = imagesOutDir.appendingPathComponent(exportedFileName)
+
+            if let srcUrl = imageUrl {
+                try writeBundledImage(from: srcUrl, to: exportedImageUrl, asPNG: usePNG)
+            }
+            
             let info = imageUrl.flatMap { readImageInfo(url: $0) }
             let w = Double(info?.width ?? 1920)
             let h = Double(info?.height ?? 1080)
@@ -630,7 +666,7 @@ private enum ColmapExporter {
                                nextImageID,
                                Double(q.real), Double(q.imag.x), Double(q.imag.y), Double(q.imag.z),
                                Double(t.x), Double(t.y), Double(t.z),
-                               cameraID, imageName)
+                               cameraID,exportedFileName )
             imageLines.append(line1)
             imageLines.append("")
             nextImageID += 1
@@ -683,6 +719,36 @@ private enum ColmapExporter {
 
         return (w, h, f35)
     }
+    
+    private static func writeBundledImage(from srcUrl: URL, to dstUrl: URL, asPNG: Bool) throws {
+        guard let source = CGImageSourceCreateWithURL(srcUrl as CFURL, nil),
+              let cgImage = CGImageSourceCreateImageAtIndex(source, 0, nil) else {
+            throw NSError(domain: "ColmapExporter", code: 1,
+                          userInfo: [NSLocalizedDescriptionKey: "Failed to decode image \(srcUrl.lastPathComponent)"])
+        }
+
+        let utType = asPNG ? UTType.png.identifier as CFString : UTType.jpeg.identifier as CFString
+        guard let destination = CGImageDestinationCreateWithURL(dstUrl as CFURL, utType, 1, nil) else {
+            throw NSError(domain: "ColmapExporter", code: 2,
+                          userInfo: [NSLocalizedDescriptionKey: "Failed to create image destination \(dstUrl.lastPathComponent)"])
+        }
+
+        // Carry over original EXIF/TIFF metadata and set 95% quality for JPEG
+        var options: [CFString: Any] = [:]
+        if let existingProps = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any] {
+            options = existingProps
+        }
+        if !asPNG {
+            options[kCGImageDestinationLossyCompressionQuality] = 0.95
+        }
+
+        CGImageDestinationAddImage(destination, cgImage, options as CFDictionary)
+        guard CGImageDestinationFinalize(destination) else {
+            throw NSError(domain: "ColmapExporter", code: 3,
+                          userInfo: [NSLocalizedDescriptionKey: "Failed to finalize image \(dstUrl.lastPathComponent)"])
+        }
+    }
+
 }
 
 // MARK: - Output Metadata Embedder (OBJ / MTL / USDA / USDZ)
