@@ -29,7 +29,7 @@ struct HelloPhotogrammetry: ParsableCommand {
     
     public static let configuration = CommandConfiguration(
         abstract: "Reconstructs 3D USDZ model from a folder of images.",
-        version: "2.5.0"
+        version: "2.5.1"
         )
     
     @Argument(help: "The local input file folder of images.")
@@ -679,7 +679,35 @@ private enum ColmapExporter {
                 orderedCameras.append((id: cameraID, key: camKey))
             }
             
-            let c2wColmap = simd_mul(pose.transform.matrix, rkToColmapAxes)
+            let orientation = info?.orientation ?? 1
+            let exifRot: simd_float4x4
+            switch orientation {
+            case 6: // 90° CW to upright portrait
+                exifRot = simd_float4x4(
+                    SIMD4<Float>( 0, -1, 0, 0),
+                    SIMD4<Float>( 1,  0, 0, 0),
+                    SIMD4<Float>( 0,  0, 1, 0),
+                    SIMD4<Float>( 0,  0, 0, 1)
+                )
+            case 8: // 90° CCW to upright portrait
+                exifRot = simd_float4x4(
+                    SIMD4<Float>( 0,  1, 0, 0),
+                    SIMD4<Float>(-1,  0, 0, 0),
+                    SIMD4<Float>( 0,  0, 1, 0),
+                    SIMD4<Float>( 0,  0, 0, 1)
+                )
+            case 3: // 180° upside-down landscape
+                exifRot = simd_float4x4(
+                    SIMD4<Float>(-1,  0, 0, 0),
+                    SIMD4<Float>( 0, -1, 0, 0),
+                    SIMD4<Float>( 0,  0, 1, 0),
+                    SIMD4<Float>( 0,  0, 0, 1)
+                )
+            default: // 1 (upright landscape)
+                exifRot = matrix_identity_float4x4
+            }
+
+            let c2wColmap = simd_mul(simd_mul(pose.transform.matrix, rkToColmapAxes), exifRot)
             let w2cColmap = simd_inverse(c2wColmap)
             let rot3x3 = simd_float3x3(
                 SIMD3<Float>(w2cColmap.columns.0.x, w2cColmap.columns.0.y, w2cColmap.columns.0.z),
@@ -688,12 +716,13 @@ private enum ColmapExporter {
             )
             let q = simd_quatf(rot3x3)
             let t = w2cColmap.columns.3
-            
+
             let line1 = String(format: "%d %.9f %.9f %.9f %.9f %.9f %.9f %.9f %d %@",
                                nextImageID,
                                Double(q.real), Double(q.imag.x), Double(q.imag.y), Double(q.imag.z),
                                Double(t.x), Double(t.y), Double(t.z),
-                               cameraID,exportedFileName )
+                               cameraID, exportedFileName as NSString)
+
             imageLines.append(line1)
             imageLines.append("")
             nextImageID += 1
@@ -733,7 +762,7 @@ private enum ColmapExporter {
         try pointsTxt.write(to: outDir.appendingPathComponent("points3D.txt"), atomically: true, encoding: .utf8)
     }
     
-    private static func readImageInfo(url: URL) -> (width: Int, height: Int, focalLength35mm: Double?)? {
+    private static func readImageInfo(url: URL) -> (width: Int, height: Int, focalLength35mm: Double?, orientation: Int)? {
         guard let source = CGImageSourceCreateWithURL(url as CFURL, nil),
               let props = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
               let w = props[kCGImagePropertyPixelWidth] as? Int,
@@ -741,13 +770,15 @@ private enum ColmapExporter {
             return nil
         }
         let orientation = (props[kCGImagePropertyOrientation] as? NSNumber)?.intValue ?? 1
-            let isRotated = [5, 6, 7, 8].contains(orientation)
-            let finalW = isRotated ? h : w
-            let finalH = isRotated ? w : h
-            let exif = props[kCGImagePropertyExifDictionary] as? [CFString: Any]
-            let f35 = (exif?[kCGImagePropertyExifFocalLenIn35mmFilm] as? NSNumber)?.doubleValue
-            return (finalW, finalH, f35)
+        let isRotated = [5, 6, 7, 8].contains(orientation)
+        let finalW = isRotated ? h : w
+        let finalH = isRotated ? w : h
+        let exif = props[kCGImagePropertyExifDictionary] as? [CFString: Any]
+        let f35 = (exif?[kCGImagePropertyExifFocalLenIn35mmFilm] as? NSNumber)?.doubleValue
+        return (finalW, finalH, f35, orientation)
     }
+
+
     
     private static func writeBundledImage(from srcUrl: URL, to dstUrl: URL, asPNG: Bool) throws {
         guard let source = CGImageSourceCreateWithURL(srcUrl as CFURL, nil) else {
