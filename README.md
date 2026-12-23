@@ -1,8 +1,8 @@
-# HelloPhotogrammetry (v2.5.0)
+# HelloPhotogrammetry (v2.5.1)
 
 An expanded command-line photogrammetry tool for macOS built on Apple's RealityKit `PhotogrammetrySession` API (originally based on Apple's WWDC21 sample code).
 
-In addition to standard `.usdz` and unpacked `.obj`/`.usda`/PBR texture generation, **v2.5.0** exposes newer RealityKit Object Capture capabilities—including object-mask toggling, quad mesh generation, custom polygon/texture budgets, self-contained COLMAP dataset export (`sparse/0`, upright 95% `.jpg`/`.png` `images/`, and Apple Vision foreground `masks/`) for 3D Gaussian Splatting, persistent config defaults, embedded model metadata, and end-of-run process summaries.
+In addition to standard `.usdz` and unpacked `.obj`/`.usda`/PBR texture generation, **v2.5.1** exposes newer RealityKit Object Capture capabilities—including object-mask toggling, quad mesh generation, custom polygon/texture budgets, self-contained COLMAP dataset export (`sparse/0`, upright 95% `.jpg`/`.png` `images/`, and Apple Vision foreground `masks/`) for 3D Gaussian Splatting, persistent config defaults, embedded model metadata, and end-of-run process summaries.
 
 ---
 
@@ -13,14 +13,14 @@ In addition to standard `.usdz` and unpacked `.obj`/`.usda`/PBR texture generati
 ---
 
 ## Quick Start (Prebuilt Binary)
-1. Download `HelloPhotogrammetry-v2.5.0-macOS-universal.zip` from the [Releases](https://github.com) page and unzip it.
+1. Download `HelloPhotogrammetry-v2.5.1-macOS-universal.zip` from the [Releases](https://github.com) page and unzip it.
 2. Because the universal binary (`arm64` + `x86_64`) is ad-hoc signed, remove the macOS quarantine flag once before running:
    ```bash
    xattr -d com.apple.quarantine ./HelloPhotogrammetry
    ```
 3. Run your first reconstruction:
    ```bash
-   ./HelloPhotogrammetry /path/to/images /path/to/output.usdz -d full -o sequential -f high
+   ./HelloPhotogrammetry /path/to/images /path/to/output.usdz -d full -f high
    ```
 
 ---
@@ -84,7 +84,6 @@ OPTIONS:
 ```bash
 ./HelloPhotogrammetry ./room_photos ./room_scan.usdz \
   -d full \
-  -o sequential \
   -f high \
   --disable-object-masking
 ```
@@ -96,22 +95,22 @@ mkdir -p ./unpacked_model
 ./HelloPhotogrammetry ./my_photos ./unpacked_model -d full --quads
 ```
 
-### 4. Export Self-Contained COLMAP Bundle for 3D Gaussian Splatting (Brush / Postshot / gsplat)
-Skips mesh baking, writes `cameras.txt`, `images.txt`, and `points3D.txt`, and automatically converts aligned photos (including `.HEIC` and `.DNG`) into upright 95% `.jpg` files in `./splat_dataset/images/`:
+### 4. Export Self-Contained COLMAP Bundle for Full-Scene 3D Gaussian Splatting (Brush / Postshot / gsplat)
+Skips mesh baking, disables foreground object masking so background points are preserved in `points3D.txt`, and converts aligned photos (including `.HEIC` and `.TIFF`) into upright 95% `.jpg` files in `./splat_dataset/images/`:
 ```bash
-./HelloPhotogrammetry ./my_photos \
+./HelloPhotogrammetry ./scene_photos \
   --poses-only \
-  -o sequential \
+  --disable-object-masking \
   -f high \
   --colmap-dir ./splat_dataset/sparse/0
 ```
+*(Tip: Add `-o sequential` if your photos or extracted video frames were captured in strict spatial order to speed up matching.)*
 
 ### 5. Turntable / Object Splat with Foreground Subject Masks (`--export-masks`)
-Generates matching black-and-white foreground masks via Apple's `Vision` framework into `./splat_dataset/masks/` (or pass `--image-format png` for lossless PNGs and masks) so Brush or Postshot isolates the object without background streaks:
+Keeps RealityKit's foreground object focus enabled and generates matching black-and-white masks via Apple's `Vision` framework into `./splat_dataset/masks/` (or pass `--image-format png` for lossless PNGs and masks) so Brush or Postshot isolates the object cleanly:
 ```bash
 ./HelloPhotogrammetry ./object_photos \
   --poses-only \
-  -o sequential \
   -f high \
   --export-masks \
   --colmap-dir ./splat_dataset/sparse/0
