@@ -29,7 +29,7 @@ struct HelloPhotogrammetry: ParsableCommand {
     
     public static let configuration = CommandConfiguration(
         abstract: "Reconstructs 3D USDZ model from a folder of images.",
-        version: "2.5.1"
+        version: "2.5.2"
         )
     
     @Argument(help: "The local input file folder of images.")
@@ -829,16 +829,14 @@ private enum ColmapExporter {
                           userInfo: [NSLocalizedDescriptionKey: "--export-masks requires macOS 14.0 or newer."])
         }
 
-        let (result, activeHandler): (VNInstanceMaskObservation, VNImageRequestHandler) = try autoreleasepool {
+        let optionalResult: (VNInstanceMaskObservation, VNImageRequestHandler)? = try autoreleasepool {
             let request = VNGenerateForegroundInstanceMaskRequest()
             let handler = VNImageRequestHandler(url: srcUrl, options: [:])
             do {
                 try handler.perform([request])
-                guard let obs = request.results?.first else {
-                    throw NSError(domain: "ColmapExporter", code: 5,
-                                  userInfo: [NSLocalizedDescriptionKey: "No foreground subject detected in \(srcUrl.lastPathComponent)"])
+                if let obs = request.results?.first {
+                    return (obs, handler)
                 }
-                return (obs, handler)
             } catch {
                 // Retry on CPU/GPU if Apple Neural Engine is temporarily locked by RealityKit
                 Thread.sleep(forTimeInterval: 0.25)
@@ -846,13 +844,47 @@ private enum ColmapExporter {
                 fallbackRequest.usesCPUOnly = true
                 let fallbackHandler = VNImageRequestHandler(url: srcUrl, options: [:])
                 try fallbackHandler.perform([fallbackRequest])
-                guard let fallbackObs = fallbackRequest.results?.first else {
-                    throw NSError(domain: "ColmapExporter", code: 5,
-                                  userInfo: [NSLocalizedDescriptionKey: "No foreground subject detected in \(srcUrl.lastPathComponent)"])
+                if let fallbackObs = fallbackRequest.results?.first {
+                    return (fallbackObs, fallbackHandler)
                 }
-                return (fallbackObs, fallbackHandler)
             }
+            return nil
         }
+
+        guard let (result, activeHandler) = optionalResult else {
+            print("Warning: No foreground subject detected in \(srcUrl.lastPathComponent) — writing empty (all-black) mask.")
+            let info = readImageInfo(url: srcUrl)
+            let w = info?.width ?? 1920
+            let h = info?.height ?? 1080
+            let colorSpace = CGColorSpaceCreateDeviceGray()
+            guard let ctx = CGContext(
+                data: nil,
+                width: w,
+                height: h,
+                bitsPerComponent: 8,
+                bytesPerRow: w,
+                space: colorSpace,
+                bitmapInfo: CGImageAlphaInfo.none.rawValue
+            ), let blackCG = ctx.makeImage() else {
+                throw NSError(domain: "ColmapExporter", code: 5, userInfo: [
+                    NSLocalizedDescriptionKey: "Failed to create empty mask for \(srcUrl.lastPathComponent)"
+                ])
+            }
+            let utType: CFString = asPNG ? ("public.png" as CFString) : ("public.jpeg" as CFString)
+            guard let dest = CGImageDestinationCreateWithURL(dstUrl as CFURL, utType, 1, nil) else {
+                throw NSError(domain: "ColmapExporter", code: 6, userInfo: [
+                    NSLocalizedDescriptionKey: "Failed to create mask destination for \(dstUrl.path)"
+                ])
+            }
+            CGImageDestinationAddImage(dest, blackCG, nil)
+            guard CGImageDestinationFinalize(dest) else {
+                throw NSError(domain: "ColmapExporter", code: 7, userInfo: [
+                    NSLocalizedDescriptionKey: "Failed to write empty mask for \(dstUrl.path)"
+                ])
+            }
+            return
+        }
+
 
         let maskPixelBuffer = try result.generateScaledMaskForImage(
             forInstances: result.allInstances,
