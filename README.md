@@ -1,4 +1,4 @@
-# HelloPhotogrammetry (v2.5.1)
+# HelloPhotogrammetry (v2.5.2)
 
 An expanded command-line photogrammetry tool for macOS built on Apple's RealityKit `PhotogrammetrySession` API (originally based on Apple's WWDC21 sample code).
 
